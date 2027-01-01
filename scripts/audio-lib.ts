@@ -97,6 +97,25 @@ export interface MatchReport {
   errors: string[];
 }
 
+/**
+ * What to do when ffmpeg can't be used, or null when it can. `ffmpeg-static` is only a wrapper: its
+ * install script downloads the program, and npm may block that script. A later `npm install` says
+ * "up to date" without running it, so the advice is `npm rebuild`.
+ */
+export function ffmpegProblem(path: string | null, exists: boolean, system: string): string | null {
+  if (!path)
+    return `ffmpeg-static has no ffmpeg for this computer (${system}).\n  Install ffmpeg yourself and set the FFMPEG_BIN environment variable to its full path.`;
+  if (exists) return null;
+  return [
+    `ffmpeg is not downloaded yet: ${path} is missing.`,
+    '  ffmpeg-static downloads it with an install script, which npm may have blocked.',
+    '  1. If npm said that install scripts were blocked: npm install-scripts approve ffmpeg-static',
+    '  2. Download it: npm rebuild ffmpeg-static   (npm install alone says "up to date" and skips it)',
+    '  3. Still missing? See the download error with: node node_modules/ffmpeg-static/install.js',
+    '  If FFMPEG_BIN is set, it must be the full path of an existing ffmpeg.',
+  ].join('\n');
+}
+
 /** Matches every file's labels to the script by number (D140c). */
 export function matchLabels(
   script: ReadonlyMap<number, string>,
@@ -109,18 +128,24 @@ export function matchLabels(
     for (const l of labels) {
       const where = `${file} line ${l.line}`;
       if (!/^\d+$/.test(l.text)) {
-        errors.push(`${where}: label "${l.text}" is not a script number`);
+        errors.push(
+          l.text
+            ? `${where}: the name "${l.text}" is not a script number; use only the line's number, such as 12`
+            : `${where}: this mark has no name; name it with the line's number, or delete it`,
+        );
         continue;
       }
       const n = Number(l.text);
       const clip = script.get(n);
       if (!clip) {
-        errors.push(`${where}: ${n} is not in the script (extra)`);
+        errors.push(
+          `${where}: ${n} is not in the script, which has lines 1–${Math.max(...script.keys())}`,
+        );
         continue;
       }
       if (l.end - l.start < 0.05) {
         errors.push(
-          `${where}: ${n} is a point label; select the words first (Audacity: Ctrl+B, REAPER: Shift+R)`,
+          `${where}: ${n} is a point label with no length; select the words first, then add a region (REAPER) or label (Audacity)`,
         );
         continue;
       }

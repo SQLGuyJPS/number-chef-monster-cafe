@@ -19,6 +19,7 @@ import {
 import { parseScript, voiceInventory } from '../src/engine/voiceScript';
 import {
   encodeArgs,
+  ffmpegProblem,
   gainFor,
   matchLabels,
   parseDurationMs,
@@ -77,9 +78,18 @@ async function pool<T>(items: readonly T[], n: number, f: (t: T) => Promise<void
 }
 
 async function main() {
-  if (!ffmpegPath || !existsSync(ffmpegPath as unknown as string))
-    fail('ffmpeg-static has no binary for this platform (re-run npm install)');
-  if (!existsSync(src)) fail(`no folder ${src}`);
+  const ffmpeg = ffmpegPath as unknown as string | null;
+  const noFfmpeg = ffmpegProblem(
+    ffmpeg,
+    !!ffmpeg && existsSync(ffmpeg),
+    `${process.platform} ${process.arch}`,
+  );
+  // A dry run only reads the marks, so it still works and says what the real build will need.
+  if (noFfmpeg && !dryRun) fail(noFfmpeg);
+  if (!existsSync(src) || !statSync(src).isDirectory())
+    fail(
+      `no folder ${src}\n  Create it and put the WAV and its marks there, or name another one: npm run audio:build -- --src <folder>`,
+    );
   if (!existsSync(scriptFile))
     fail(`no script ${scriptFile} (run npm run audio:todo${isSpike ? ' -- --spike' : ''})`);
   if (!Number.isFinite(kbps) || kbps < 32 || kbps > 128) fail('--kbps must be 32–128');
@@ -95,13 +105,19 @@ async function main() {
   const wavs = names.filter((f) => extname(f).toLowerCase() === '.wav');
   const labelFiles = names.filter((f) => /^\.(txt|csv)$/i.test(extname(f)));
   const stem = (f: string) => f.slice(0, -extname(f).length);
+  if (wavs.length === 0)
+    fail(
+      `no WAV files in ${src}\n  ${names.length ? `It has: ${names.slice(0, 10).join(', ')}` : 'The folder is empty.'}\n  Render the recording as WAV into this folder, with its marks beside it under the same name.`,
+    );
   const problems: string[] = [];
   for (const t of labelFiles)
     if (!wavs.some((w) => stem(w) === stem(t))) problems.push(`${t} has no WAV with the same name`);
   const pairs = wavs.flatMap((w) => {
     const [t, other] = labelFiles.filter((x) => stem(x) === stem(w));
     if (!t) {
-      problems.push(`${w} has no label file (${stem(w)}.txt or ${stem(w)}.csv)`);
+      problems.push(
+        `${w} has no marks beside it; export them as ${stem(w)}.csv (REAPER) or ${stem(w)}.txt (Audacity)`,
+      );
       return [];
     }
     if (other) {
@@ -124,7 +140,13 @@ async function main() {
     `  ${report.takes.length} labelled, ${report.missing.length} missing${report.missing.length ? `: ${report.missing.join(', ')}` : ''}`,
   );
   if (problems.length) fail(`fix these first:\n  ${problems.join('\n  ')}`);
-  if (dryRun || report.takes.length === 0) return;
+  if (report.takes.length === 0)
+    fail('the marks are empty: no regions or labels found; mark the words and export again');
+  if (dryRun) {
+    console.log('audio:build: the marks are fine (dry run, nothing written)');
+    if (noFfmpeg) console.log(`audio:build: before the real build: ${noFfmpeg}`);
+    return;
+  }
 
   // One loudness measurement per master, so every clip from a take gets the same gain (D140b).
   const gain = new Map<string, number>();
@@ -140,6 +162,10 @@ async function main() {
       'null',
       '-',
     ]);
+    if (r.code !== 0)
+      fail(
+        `ffmpeg could not read ${p.wav}; render it again as WAV\n  ${r.stderr.split('\n').filter(Boolean).slice(-2).join('\n  ')}`,
+      );
     gain.set(p.file, gainFor(parseLoudness(r.stderr)));
     console.log(`  ${p.file}: gain ${gain.get(p.file)} dB`);
   }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   encodeArgs,
+  ffmpegProblem,
   filterChain,
   gainFor,
   matchLabels,
@@ -70,7 +71,7 @@ describe('REAPER regions (D192)', () => {
   it('keeps unnamed regions and numbered markers so the match reports them', () => {
     const { labels } = parseRegions('#,Name,Start,End,Length\nR1,,0,1,1\nM1,3,2,,\n');
     const r = matchLabels(new Map([[3, 'num.2.lead']]), [{ file: 'a.csv', labels }]);
-    expect(r.errors.join('\n')).toMatch(/label "" is not a script number/);
+    expect(r.errors.join('\n')).toMatch(/this mark has no name/);
     expect(r.errors.join('\n')).toMatch(/3 is a point label/);
   });
   it('reports bars, frames and a missing header instead of skipping them', () => {
@@ -132,5 +133,16 @@ describe('processing chain (D140, D145)', () => {
     );
     expect(r[0]).toMatch(/pip\s+2 clips\s+4 KB/);
     expect(r[2]).toMatch(/total\s+3 clips\s+5 KB/);
+  });
+});
+
+describe('ffmpeg check', () => {
+  it('tells a blocked download from an unsupported computer', () => {
+    expect(ffmpegProblem('/x/ffmpeg', true, 'linux x64')).toBeNull();
+    const blocked = ffmpegProblem('C:\\x\\ffmpeg.exe', false, 'win32 x64');
+    expect(blocked).toContain('C:\\x\\ffmpeg.exe is missing');
+    expect(blocked).toContain('npm install-scripts approve ffmpeg-static');
+    expect(blocked).toContain('npm rebuild ffmpeg-static');
+    expect(ffmpegProblem(null, false, 'win32 arm64')).toMatch(/win32 arm64[^]*FFMPEG_BIN/);
   });
 });
