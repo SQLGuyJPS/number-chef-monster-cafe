@@ -1,5 +1,5 @@
-// `npm run audio:build -- --src <folder>` (SPEC §8.4, D140c, D144): the owner's Audacity masters
-// (WAV + label export) → public/audio/<voice>/<clipId>.m4a + public/audio/manifest.json.
+// `npm run audio:build -- --src <folder>` (SPEC §8.4, D140c, D144): the owner's masters
+// (WAV + Audacity label export or REAPER region CSV, D192) → public/audio/<voice>/<clipId>.m4a + public/audio/manifest.json.
 //
 // Options: --src <folder> (default voice-masters), --script <md> (default docs/VOICE_SPIKE.md when
 // the folder name contains "spike", else docs/VOICE_SCRIPT.md), --voices a,b (only these),
@@ -24,6 +24,7 @@ import {
   parseDurationMs,
   parseLabels,
   parseLoudness,
+  parseRegions,
   sizeReport,
   voicesForClip,
   type Take,
@@ -89,23 +90,30 @@ async function main() {
   const script = parseScript(readFileSync(scriptFile, 'utf8'));
   console.log(`audio:build: ${src} against ${scriptFile} (${script.size} lines)`);
 
-  // Every WAV needs its label file (same name, .txt) and the other way round.
+  // Every WAV needs its label file (same name, .txt from Audacity or .csv from REAPER) and the other way round.
   const names = readdirSync(src).filter((f) => statSync(join(src, f)).isFile());
   const wavs = names.filter((f) => extname(f).toLowerCase() === '.wav');
-  const txts = names.filter((f) => extname(f).toLowerCase() === '.txt');
+  const labelFiles = names.filter((f) => /^\.(txt|csv)$/i.test(extname(f)));
   const stem = (f: string) => f.slice(0, -extname(f).length);
   const problems: string[] = [];
-  for (const t of txts)
+  for (const t of labelFiles)
     if (!wavs.some((w) => stem(w) === stem(t))) problems.push(`${t} has no WAV with the same name`);
   const pairs = wavs.flatMap((w) => {
-    const t = txts.find((x) => stem(x) === stem(w));
+    const [t, other] = labelFiles.filter((x) => stem(x) === stem(w));
     if (!t) {
-      problems.push(`${w} has no label file (${stem(w)}.txt)`);
+      problems.push(`${w} has no label file (${stem(w)}.txt or ${stem(w)}.csv)`);
       return [];
     }
-    return [
-      { wav: join(src, w), file: t, labels: parseLabels(readFileSync(join(src, t), 'utf8')) },
-    ];
+    if (other) {
+      problems.push(`${w} has two label files (${t} and ${other}); keep one`);
+      return [];
+    }
+    const text = readFileSync(join(src, t), 'utf8');
+    if (extname(t).toLowerCase() === '.txt')
+      return [{ wav: join(src, w), file: t, labels: parseLabels(text) }];
+    const regions = parseRegions(text);
+    problems.push(...regions.errors.map((e) => `${t} ${e}`));
+    return [{ wav: join(src, w), file: t, labels: regions.labels }];
   });
   const report = matchLabels(
     script,

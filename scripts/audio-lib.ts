@@ -2,7 +2,7 @@
 // process here, so tests/unit/audioLib.test.ts covers the matching, the filter chain and parsing.
 import { VOICE_SHIFTS } from '../src/engine/clips';
 
-/** One Audacity region label: seconds and the text typed for it. */
+/** One Audacity label or REAPER region: seconds and the text typed for it. */
 export interface Label {
   start: number;
   end: number;
@@ -26,6 +26,58 @@ export function parseLabels(txt: string): Label[] {
     out.push({ start, end, text: rest.join('\t').trim(), line: i + 1 });
   });
   return out;
+}
+
+/** One line of a CSV: commas, with "quoted, fields" and "" for a quote. */
+function csvFields(line: string): string[] {
+  return [...line.matchAll(/(?:^|,)(?:"((?:[^"]|"")*)"|([^,]*))/g)].map((m) =>
+    (m[1]?.replace(/""/g, '"') ?? m[2] ?? '').trim(),
+  );
+}
+
+/** Seconds from `83.25` or `1:23.25` / `0:01:23.25`; NaN for bars, frames or samples-like text. */
+function regionSeconds(text: string): number {
+  if (!/^(?:\d+:){0,2}\d+(?:\.\d+)?$/.test(text)) return Number.NaN;
+  return text.split(':').reduce((total, part) => total * 60 + Number(part), 0);
+}
+
+/**
+ * REAPER's Region/Marker Manager CSV export (D192). Columns are found by their header names, so
+ * their order and any extra ones don't matter. Times follow the project's ruler unit, so a unit
+ * that can't be read is an error rather than a skipped line. Markers are notes, unless named with a
+ * number: those are kept as point labels, which `matchLabels` reports.
+ */
+export function parseRegions(csv: string): { labels: Label[]; errors: string[] } {
+  const lines = csv.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const head = lines.findIndex((l) => l.trim());
+  const cols = csvFields(lines[head] ?? '').map((c) => c.toLowerCase());
+  const [id, name, start, end] = ['#', 'name', 'start', 'end'].map((c) => cols.indexOf(c)) as [
+    number,
+    number,
+    number,
+    number,
+  ];
+  if (name < 0 || start < 0 || end < 0)
+    return { labels: [], errors: ['the first line needs the columns Name, Start and End'] };
+  const labels: Label[] = [];
+  const errors: string[] = [];
+  lines.forEach((raw, i) => {
+    if (i <= head || !raw.trim()) return;
+    const f = csvFields(raw);
+    const text = f[name] ?? '';
+    const marker = /^M/i.test(f[id] ?? '');
+    if (marker && !/^\d+$/.test(text)) return;
+    const a = regionSeconds(f[start] ?? '');
+    const b = marker ? a : regionSeconds(f[end] ?? '');
+    if (Number.isNaN(a) || Number.isNaN(b)) {
+      errors.push(
+        `line ${i + 1}: can't read the times "${f[start] ?? ''}" and "${f[end] ?? ''}"; set REAPER's ruler to Seconds and export again`,
+      );
+      return;
+    }
+    labels.push({ start: a, end: b, text, line: i + 1 });
+  });
+  return { labels, errors };
 }
 
 export interface Take {
@@ -67,7 +119,9 @@ export function matchLabels(
         continue;
       }
       if (l.end - l.start < 0.05) {
-        errors.push(`${where}: ${n} is a point label; select the words and press Ctrl+B`);
+        errors.push(
+          `${where}: ${n} is a point label; select the words first (Audacity: Ctrl+B, REAPER: Shift+R)`,
+        );
         continue;
       }
       const prev = seen.get(n);
