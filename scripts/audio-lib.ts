@@ -187,6 +187,27 @@ export function parseLoudness(stderr: string): number {
   }
 }
 
+/** The input's length in seconds from ffmpeg's `Duration: HH:MM:SS.xx` line; NaN if absent. */
+export function parseInputSeconds(stderr: string): number {
+  const m = /Duration: (\d+):(\d+):(\d+(?:\.\d+)?)/.exec(stderr);
+  return m ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) : Number.NaN;
+}
+
+/** Why marks can't belong to this WAV, or null: past its end there is nothing to cut. */
+export function marksPastEnd(
+  file: string,
+  labels: readonly Label[],
+  wavSeconds: number,
+): string | null {
+  const late = labels.filter((l) => l.end > wavSeconds + 0.25);
+  if (!late.length) return null;
+  return [
+    `${file}: ${late.length} of ${labels.length} marks end after the WAV does (it is ${wavSeconds.toFixed(1)} s long; the last mark ends at ${Math.max(...late.map((l) => l.end)).toFixed(1)} s).`,
+    '    The WAV must be the whole project from 0:00 (REAPER: File → Render, Bounds: Entire project),',
+    '    and the mark times must be in seconds (REAPER: right-click the ruler, Seconds, then export again).',
+  ].join('\n');
+}
+
 /** The last `time=HH:MM:SS.xx` ffmpeg reports: the encoded duration in ms. */
 export function parseDurationMs(stderr: string): number {
   const all = [...stderr.matchAll(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g)];

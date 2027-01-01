@@ -4,8 +4,10 @@ import {
   ffmpegProblem,
   filterChain,
   gainFor,
+  marksPastEnd,
   matchLabels,
   parseDurationMs,
+  parseInputSeconds,
   parseLabels,
   parseLoudness,
   parseRegions,
@@ -144,5 +146,17 @@ describe('ffmpeg check', () => {
     expect(blocked).toContain('npm install-scripts approve ffmpeg-static');
     expect(blocked).toContain('npm rebuild ffmpeg-static');
     expect(ffmpegProblem(null, false, 'win32 arm64')).toMatch(/win32 arm64[^]*FFMPEG_BIN/);
+  });
+});
+
+describe('marks against the WAV length', () => {
+  const at = (start: number, end: number) => ({ start, end, text: '1', line: 2 });
+  it('reads the length and reports marks past the end', () => {
+    expect(parseInputSeconds('  Duration: 00:01:04.50, bitrate: 1152 kb/s')).toBe(64.5);
+    expect(parseInputSeconds('nothing')).toBeNaN();
+    expect(marksPastEnd('a.csv', [at(1, 2), at(3, 4.1)], 4)).toBeNull();
+    expect(marksPastEnd('a.csv', [at(1, 2), at(10, 11)], 4)).toMatch(
+      /1 of 2 marks end after the WAV does \(it is 4\.0 s long; the last mark ends at 11\.0 s\)/,
+    );
   });
 });

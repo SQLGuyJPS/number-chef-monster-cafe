@@ -5,7 +5,16 @@
 // the folder name contains "spike", else docs/VOICE_SCRIPT.md), --voices a,b (only these),
 // --kbps 48|64, --jobs N, --dry-run (match labels and report only).
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ffmpegPath from 'ffmpeg-static';
@@ -21,8 +30,10 @@ import {
   encodeArgs,
   ffmpegProblem,
   gainFor,
+  marksPastEnd,
   matchLabels,
   parseDurationMs,
+  parseInputSeconds,
   parseLabels,
   parseLoudness,
   parseRegions,
@@ -139,6 +150,19 @@ async function main() {
   console.log(
     `  ${report.takes.length} labelled, ${report.missing.length} missing${report.missing.length ? `: ${report.missing.join(', ')}` : ''}`,
   );
+  // Marks from another render, or in another time unit, would cut nothing from every clip.
+  if (!noFfmpeg)
+    for (const p of pairs.filter((x) => x.labels.length)) {
+      const seconds = parseInputSeconds((await run(['-hide_banner', '-i', p.wav])).stderr);
+      if (Number.isNaN(seconds)) continue; // unreadable: reported by the loudness pass below
+      const first = Math.min(...p.labels.map((l) => l.start));
+      const last = Math.max(...p.labels.map((l) => l.end));
+      console.log(
+        `  ${basename(p.wav)}: ${seconds.toFixed(1)} s long, marks from ${first.toFixed(1)} s to ${last.toFixed(1)} s`,
+      );
+      const late = marksPastEnd(p.file, p.labels, seconds);
+      if (late) problems.push(late);
+    }
   if (problems.length) fail(`fix these first:\n  ${problems.join('\n  ')}`);
   if (report.takes.length === 0)
     fail('the marks are empty: no regions or labels found; mark the words and export again');
@@ -182,22 +206,48 @@ async function main() {
   const written: VoiceManifest['voices'] = {};
   const sizes = new Map<string, number[]>();
   const failed: string[] = [];
+  const silent = new Map<number, Take>();
   let done = 0;
   await pool(work, jobs, async ({ take, voice, wav }) => {
     const out = join(outRoot, voice, `${take.clip}.m4a`);
     mkdirSync(dirname(out), { recursive: true });
-    const r = await run(encodeArgs(wav, take, voice, gain.get(take.file) ?? 0, out, kbps));
+    // Written beside the clip and renamed, so a failed cut leaves no stub and keeps an older clip.
+    const part = join(outRoot, voice, `${take.clip}.part.m4a`);
+    const r = await run(encodeArgs(wav, take, voice, gain.get(take.file) ?? 0, part, kbps));
     const ms = parseDurationMs(r.stderr);
     if (r.code !== 0 || ms <= 0) {
-      failed.push(
-        `${voice}/${take.clip}: ${r.stderr.split('\n').filter(Boolean).slice(-2).join(' | ')}`,
-      );
+      rmSync(part, { force: true });
+      if (r.code === 0) silent.set(take.n, take);
+      else
+        failed.push(
+          `${voice}/${take.clip}: ${r.stderr
+            .split(/[\r\n]+/)
+            .filter(Boolean)
+            .slice(-2)
+            .join(' | ')}`,
+        );
       return;
     }
+    renameSync(part, out);
     (written[voice] ??= {})[take.clip] = ms;
     sizes.set(voice, [...(sizes.get(voice) ?? []), statSync(out).size]);
     if (++done % 50 === 0) console.log(`  ${done} / ${work.length}`);
   });
+  if (silent.size)
+    fail(
+      `no sound at ${silent.size} of ${report.takes.length} marks, so nothing was cut there:\n  ${[
+        ...silent.values(),
+      ]
+        .sort((a, b) => a.n - b.n)
+        .slice(0, 10)
+        .map(
+          (t) =>
+            `line ${t.n} (${t.clip}): ${t.start.toFixed(2)}–${t.end.toFixed(2)} s in ${t.file}`,
+        )
+        .join(
+          '\n  ',
+        )}\n  Play the WAV at those times. If the words are elsewhere, render the entire project from 0:00 and export the marks again.`,
+    );
   if (failed.length)
     fail(`${failed.length} clip(s) failed:\n  ${failed.slice(0, 10).join('\n  ')}`);
 
