@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   encodeArgs,
+  ffmpegProblem,
   filterChain,
   gainFor,
+  marksPastEnd,
   matchLabels,
   parseDurationMs,
+  parseInputSeconds,
   parseLabels,
   parseLoudness,
+  parseRegions,
   sizeReport,
   voicesForClip,
 } from '../../scripts/audio-lib';
@@ -48,6 +52,39 @@ describe('Audacity labels (D140c)', () => {
     expect(r.errors.join('\n')).toMatch(/3 is a point label/);
     expect(r.errors.join('\n')).toMatch(/1 is labelled twice/);
     expect(r.errors.join('\n')).toMatch(/"two" is not a script number/);
+  });
+});
+
+describe('REAPER regions (D192)', () => {
+  it('reads regions by column name, in seconds or minutes, and skips note markers', () => {
+    const csv =
+      '\uFEFF#,Name,Start,End,Length\r\nR1,1,0.500,1.250,0.750\r\nM1,"cough, redo",1.300,,\r\nR7,"2",1:02.500,1:03.100,0:00.600\r\n';
+    expect(parseRegions(csv)).toEqual({
+      labels: [
+        { start: 0.5, end: 1.25, text: '1', line: 2 },
+        { start: 62.5, end: 63.1, text: '2', line: 4 },
+      ],
+      errors: [],
+    });
+    expect(parseRegions('End,Start,Color,Name\n2,1,,"a ""b"", c"').labels).toEqual([
+      { start: 1, end: 2, text: 'a "b", c', line: 2 },
+    ]);
+  });
+  it('keeps unnamed regions and numbered markers so the match reports them', () => {
+    const { labels } = parseRegions('#,Name,Start,End,Length\nR1,,0,1,1\nM1,3,2,,\n');
+    const r = matchLabels(new Map([[3, 'num.2.lead']]), [{ file: 'a.csv', labels }]);
+    expect(r.errors.join('\n')).toMatch(/this mark has no name/);
+    expect(r.errors.join('\n')).toMatch(/3 is a point label/);
+  });
+  it('reports bars, frames and a missing header instead of skipping them', () => {
+    const r = parseRegions(
+      '#,Name,Start,End,Length\nR1,1,1.1.00,1.3.00,0.2.00\nR2,2,0:00:01:12,0:00:02:00,0',
+    );
+    expect(r.labels).toEqual([]);
+    expect(r.errors).toHaveLength(2);
+    expect(r.errors[0]).toMatch(/line 2: .*ruler to Seconds/);
+    expect(parseRegions('R1,1,0,1,1').errors).toHaveLength(1);
+    expect(parseRegions('').errors).toHaveLength(1);
   });
 });
 
@@ -98,5 +135,28 @@ describe('processing chain (D140, D145)', () => {
     );
     expect(r[0]).toMatch(/pip\s+2 clips\s+4 KB/);
     expect(r[2]).toMatch(/total\s+3 clips\s+5 KB/);
+  });
+});
+
+describe('ffmpeg check', () => {
+  it('tells a blocked download from an unsupported computer', () => {
+    expect(ffmpegProblem('/x/ffmpeg', true, 'linux x64')).toBeNull();
+    const blocked = ffmpegProblem('C:\\x\\ffmpeg.exe', false, 'win32 x64');
+    expect(blocked).toContain('C:\\x\\ffmpeg.exe is missing');
+    expect(blocked).toContain('npm install-scripts approve ffmpeg-static');
+    expect(blocked).toContain('npm rebuild ffmpeg-static');
+    expect(ffmpegProblem(null, false, 'win32 arm64')).toMatch(/win32 arm64[^]*FFMPEG_BIN/);
+  });
+});
+
+describe('marks against the WAV length', () => {
+  const at = (start: number, end: number) => ({ start, end, text: '1', line: 2 });
+  it('reads the length and reports marks past the end', () => {
+    expect(parseInputSeconds('  Duration: 00:01:04.50, bitrate: 1152 kb/s')).toBe(64.5);
+    expect(parseInputSeconds('nothing')).toBeNaN();
+    expect(marksPastEnd('a.csv', [at(1, 2), at(3, 4.1)], 4)).toBeNull();
+    expect(marksPastEnd('a.csv', [at(1, 2), at(10, 11)], 4)).toMatch(
+      /1 of 2 marks end after the WAV does \(it is 4\.0 s long; the last mark ends at 11\.0 s\)/,
+    );
   });
 });

@@ -8,5 +8,5 @@ blob-report/
 .vite/
 .DS_Store
 
-# Voice recordings: WAV masters and Audacity label files stay out of git (D140b).
+# Voice recordings: WAV masters and label/region files stay out of git (D140b).
 voice-masters/

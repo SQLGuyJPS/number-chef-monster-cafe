@@ -1,11 +1,20 @@
-// `npm run audio:build -- --src <folder>` (SPEC §8.4, D140c, D144): the owner's Audacity masters
-// (WAV + label export) → public/audio/<voice>/<clipId>.m4a + public/audio/manifest.json.
+// `npm run audio:build -- --src <folder>` (SPEC §8.4, D140c, D144): the owner's masters
+// (WAV + Audacity label export or REAPER region CSV, D192) → public/audio/<voice>/<clipId>.m4a + public/audio/manifest.json.
 //
 // Options: --src <folder> (default voice-masters), --script <md> (default docs/VOICE_SPIKE.md when
 // the folder name contains "spike", else docs/VOICE_SCRIPT.md), --voices a,b (only these),
 // --kbps 48|64, --jobs N, --dry-run (match labels and report only).
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ffmpegPath from 'ffmpeg-static';
@@ -19,11 +28,15 @@ import {
 import { parseScript, voiceInventory } from '../src/engine/voiceScript';
 import {
   encodeArgs,
+  ffmpegProblem,
   gainFor,
+  marksPastEnd,
   matchLabels,
   parseDurationMs,
+  parseInputSeconds,
   parseLabels,
   parseLoudness,
+  parseRegions,
   sizeReport,
   voicesForClip,
   type Take,
@@ -76,9 +89,18 @@ async function pool<T>(items: readonly T[], n: number, f: (t: T) => Promise<void
 }
 
 async function main() {
-  if (!ffmpegPath || !existsSync(ffmpegPath as unknown as string))
-    fail('ffmpeg-static has no binary for this platform (re-run npm install)');
-  if (!existsSync(src)) fail(`no folder ${src}`);
+  const ffmpeg = ffmpegPath as unknown as string | null;
+  const noFfmpeg = ffmpegProblem(
+    ffmpeg,
+    !!ffmpeg && existsSync(ffmpeg),
+    `${process.platform} ${process.arch}`,
+  );
+  // A dry run only reads the marks, so it still works and says what the real build will need.
+  if (noFfmpeg && !dryRun) fail(noFfmpeg);
+  if (!existsSync(src) || !statSync(src).isDirectory())
+    fail(
+      `no folder ${src}\n  Create it and put the WAV and its marks there, or name another one: npm run audio:build -- --src <folder>`,
+    );
   if (!existsSync(scriptFile))
     fail(`no script ${scriptFile} (run npm run audio:todo${isSpike ? ' -- --spike' : ''})`);
   if (!Number.isFinite(kbps) || kbps < 32 || kbps > 128) fail('--kbps must be 32–128');
@@ -89,23 +111,36 @@ async function main() {
   const script = parseScript(readFileSync(scriptFile, 'utf8'));
   console.log(`audio:build: ${src} against ${scriptFile} (${script.size} lines)`);
 
-  // Every WAV needs its label file (same name, .txt) and the other way round.
+  // Every WAV needs its label file (same name, .txt from Audacity or .csv from REAPER) and the other way round.
   const names = readdirSync(src).filter((f) => statSync(join(src, f)).isFile());
   const wavs = names.filter((f) => extname(f).toLowerCase() === '.wav');
-  const txts = names.filter((f) => extname(f).toLowerCase() === '.txt');
+  const labelFiles = names.filter((f) => /^\.(txt|csv)$/i.test(extname(f)));
   const stem = (f: string) => f.slice(0, -extname(f).length);
+  if (wavs.length === 0)
+    fail(
+      `no WAV files in ${src}\n  ${names.length ? `It has: ${names.slice(0, 10).join(', ')}` : 'The folder is empty.'}\n  Render the recording as WAV into this folder, with its marks beside it under the same name.`,
+    );
   const problems: string[] = [];
-  for (const t of txts)
+  for (const t of labelFiles)
     if (!wavs.some((w) => stem(w) === stem(t))) problems.push(`${t} has no WAV with the same name`);
   const pairs = wavs.flatMap((w) => {
-    const t = txts.find((x) => stem(x) === stem(w));
+    const [t, other] = labelFiles.filter((x) => stem(x) === stem(w));
     if (!t) {
-      problems.push(`${w} has no label file (${stem(w)}.txt)`);
+      problems.push(
+        `${w} has no marks beside it; export them as ${stem(w)}.csv (REAPER) or ${stem(w)}.txt (Audacity)`,
+      );
       return [];
     }
-    return [
-      { wav: join(src, w), file: t, labels: parseLabels(readFileSync(join(src, t), 'utf8')) },
-    ];
+    if (other) {
+      problems.push(`${w} has two label files (${t} and ${other}); keep one`);
+      return [];
+    }
+    const text = readFileSync(join(src, t), 'utf8');
+    if (extname(t).toLowerCase() === '.txt')
+      return [{ wav: join(src, w), file: t, labels: parseLabels(text) }];
+    const regions = parseRegions(text);
+    problems.push(...regions.errors.map((e) => `${t} ${e}`));
+    return [{ wav: join(src, w), file: t, labels: regions.labels }];
   });
   const report = matchLabels(
     script,
@@ -115,8 +150,27 @@ async function main() {
   console.log(
     `  ${report.takes.length} labelled, ${report.missing.length} missing${report.missing.length ? `: ${report.missing.join(', ')}` : ''}`,
   );
+  // Marks from another render, or in another time unit, would cut nothing from every clip.
+  if (!noFfmpeg)
+    for (const p of pairs.filter((x) => x.labels.length)) {
+      const seconds = parseInputSeconds((await run(['-hide_banner', '-i', p.wav])).stderr);
+      if (Number.isNaN(seconds)) continue; // unreadable: reported by the loudness pass below
+      const first = Math.min(...p.labels.map((l) => l.start));
+      const last = Math.max(...p.labels.map((l) => l.end));
+      console.log(
+        `  ${basename(p.wav)}: ${seconds.toFixed(1)} s long, marks from ${first.toFixed(1)} s to ${last.toFixed(1)} s`,
+      );
+      const late = marksPastEnd(p.file, p.labels, seconds);
+      if (late) problems.push(late);
+    }
   if (problems.length) fail(`fix these first:\n  ${problems.join('\n  ')}`);
-  if (dryRun || report.takes.length === 0) return;
+  if (report.takes.length === 0)
+    fail('the marks are empty: no regions or labels found; mark the words and export again');
+  if (dryRun) {
+    console.log('audio:build: the marks are fine (dry run, nothing written)');
+    if (noFfmpeg) console.log(`audio:build: before the real build: ${noFfmpeg}`);
+    return;
+  }
 
   // One loudness measurement per master, so every clip from a take gets the same gain (D140b).
   const gain = new Map<string, number>();
@@ -132,6 +186,10 @@ async function main() {
       'null',
       '-',
     ]);
+    if (r.code !== 0)
+      fail(
+        `ffmpeg could not read ${p.wav}; render it again as WAV\n  ${r.stderr.split('\n').filter(Boolean).slice(-2).join('\n  ')}`,
+      );
     gain.set(p.file, gainFor(parseLoudness(r.stderr)));
     console.log(`  ${p.file}: gain ${gain.get(p.file)} dB`);
   }
@@ -148,22 +206,48 @@ async function main() {
   const written: VoiceManifest['voices'] = {};
   const sizes = new Map<string, number[]>();
   const failed: string[] = [];
+  const silent = new Map<number, Take>();
   let done = 0;
   await pool(work, jobs, async ({ take, voice, wav }) => {
     const out = join(outRoot, voice, `${take.clip}.m4a`);
     mkdirSync(dirname(out), { recursive: true });
-    const r = await run(encodeArgs(wav, take, voice, gain.get(take.file) ?? 0, out, kbps));
+    // Written beside the clip and renamed, so a failed cut leaves no stub and keeps an older clip.
+    const part = join(outRoot, voice, `${take.clip}.part.m4a`);
+    const r = await run(encodeArgs(wav, take, voice, gain.get(take.file) ?? 0, part, kbps));
     const ms = parseDurationMs(r.stderr);
     if (r.code !== 0 || ms <= 0) {
-      failed.push(
-        `${voice}/${take.clip}: ${r.stderr.split('\n').filter(Boolean).slice(-2).join(' | ')}`,
-      );
+      rmSync(part, { force: true });
+      if (r.code === 0) silent.set(take.n, take);
+      else
+        failed.push(
+          `${voice}/${take.clip}: ${r.stderr
+            .split(/[\r\n]+/)
+            .filter(Boolean)
+            .slice(-2)
+            .join(' | ')}`,
+        );
       return;
     }
+    renameSync(part, out);
     (written[voice] ??= {})[take.clip] = ms;
     sizes.set(voice, [...(sizes.get(voice) ?? []), statSync(out).size]);
     if (++done % 50 === 0) console.log(`  ${done} / ${work.length}`);
   });
+  if (silent.size)
+    fail(
+      `no sound at ${silent.size} of ${report.takes.length} marks, so nothing was cut there:\n  ${[
+        ...silent.values(),
+      ]
+        .sort((a, b) => a.n - b.n)
+        .slice(0, 10)
+        .map(
+          (t) =>
+            `line ${t.n} (${t.clip}): ${t.start.toFixed(2)}–${t.end.toFixed(2)} s in ${t.file}`,
+        )
+        .join(
+          '\n  ',
+        )}\n  Play the WAV at those times. If the words are elsewhere, render the entire project from 0:00 and export the marks again.`,
+    );
   if (failed.length)
     fail(`${failed.length} clip(s) failed:\n  ${failed.slice(0, 10).join('\n  ')}`);
 

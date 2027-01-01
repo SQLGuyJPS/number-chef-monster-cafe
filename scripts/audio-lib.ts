@@ -2,7 +2,7 @@
 // process here, so tests/unit/audioLib.test.ts covers the matching, the filter chain and parsing.
 import { VOICE_SHIFTS } from '../src/engine/clips';
 
-/** One Audacity region label: seconds and the text typed for it. */
+/** One Audacity label or REAPER region: seconds and the text typed for it. */
 export interface Label {
   start: number;
   end: number;
@@ -28,6 +28,58 @@ export function parseLabels(txt: string): Label[] {
   return out;
 }
 
+/** One line of a CSV: commas, with "quoted, fields" and "" for a quote. */
+function csvFields(line: string): string[] {
+  return [...line.matchAll(/(?:^|,)(?:"((?:[^"]|"")*)"|([^,]*))/g)].map((m) =>
+    (m[1]?.replace(/""/g, '"') ?? m[2] ?? '').trim(),
+  );
+}
+
+/** Seconds from `83.25` or `1:23.25` / `0:01:23.25`; NaN for bars, frames or samples-like text. */
+function regionSeconds(text: string): number {
+  if (!/^(?:\d+:){0,2}\d+(?:\.\d+)?$/.test(text)) return Number.NaN;
+  return text.split(':').reduce((total, part) => total * 60 + Number(part), 0);
+}
+
+/**
+ * REAPER's Region/Marker Manager CSV export (D192). Columns are found by their header names, so
+ * their order and any extra ones don't matter. Times follow the project's ruler unit, so a unit
+ * that can't be read is an error rather than a skipped line. Markers are notes, unless named with a
+ * number: those are kept as point labels, which `matchLabels` reports.
+ */
+export function parseRegions(csv: string): { labels: Label[]; errors: string[] } {
+  const lines = csv.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const head = lines.findIndex((l) => l.trim());
+  const cols = csvFields(lines[head] ?? '').map((c) => c.toLowerCase());
+  const [id, name, start, end] = ['#', 'name', 'start', 'end'].map((c) => cols.indexOf(c)) as [
+    number,
+    number,
+    number,
+    number,
+  ];
+  if (name < 0 || start < 0 || end < 0)
+    return { labels: [], errors: ['the first line needs the columns Name, Start and End'] };
+  const labels: Label[] = [];
+  const errors: string[] = [];
+  lines.forEach((raw, i) => {
+    if (i <= head || !raw.trim()) return;
+    const f = csvFields(raw);
+    const text = f[name] ?? '';
+    const marker = /^M/i.test(f[id] ?? '');
+    if (marker && !/^\d+$/.test(text)) return;
+    const a = regionSeconds(f[start] ?? '');
+    const b = marker ? a : regionSeconds(f[end] ?? '');
+    if (Number.isNaN(a) || Number.isNaN(b)) {
+      errors.push(
+        `line ${i + 1}: can't read the times "${f[start] ?? ''}" and "${f[end] ?? ''}"; set REAPER's ruler to Seconds and export again`,
+      );
+      return;
+    }
+    labels.push({ start: a, end: b, text, line: i + 1 });
+  });
+  return { labels, errors };
+}
+
 export interface Take {
   /** Script item number. */
   n: number;
@@ -45,6 +97,25 @@ export interface MatchReport {
   errors: string[];
 }
 
+/**
+ * What to do when ffmpeg can't be used, or null when it can. `ffmpeg-static` is only a wrapper: its
+ * install script downloads the program, and npm may block that script. A later `npm install` says
+ * "up to date" without running it, so the advice is `npm rebuild`.
+ */
+export function ffmpegProblem(path: string | null, exists: boolean, system: string): string | null {
+  if (!path)
+    return `ffmpeg-static has no ffmpeg for this computer (${system}).\n  Install ffmpeg yourself and set the FFMPEG_BIN environment variable to its full path.`;
+  if (exists) return null;
+  return [
+    `ffmpeg is not downloaded yet: ${path} is missing.`,
+    '  ffmpeg-static downloads it with an install script, which npm may have blocked.',
+    '  1. If npm said that install scripts were blocked: npm install-scripts approve ffmpeg-static',
+    '  2. Download it: npm rebuild ffmpeg-static   (npm install alone says "up to date" and skips it)',
+    '  3. Still missing? See the download error with: node node_modules/ffmpeg-static/install.js',
+    '  If FFMPEG_BIN is set, it must be the full path of an existing ffmpeg.',
+  ].join('\n');
+}
+
 /** Matches every file's labels to the script by number (D140c). */
 export function matchLabels(
   script: ReadonlyMap<number, string>,
@@ -57,17 +128,25 @@ export function matchLabels(
     for (const l of labels) {
       const where = `${file} line ${l.line}`;
       if (!/^\d+$/.test(l.text)) {
-        errors.push(`${where}: label "${l.text}" is not a script number`);
+        errors.push(
+          l.text
+            ? `${where}: the name "${l.text}" is not a script number; use only the line's number, such as 12`
+            : `${where}: this mark has no name; name it with the line's number, or delete it`,
+        );
         continue;
       }
       const n = Number(l.text);
       const clip = script.get(n);
       if (!clip) {
-        errors.push(`${where}: ${n} is not in the script (extra)`);
+        errors.push(
+          `${where}: ${n} is not in the script, which has lines 1–${Math.max(...script.keys())}`,
+        );
         continue;
       }
       if (l.end - l.start < 0.05) {
-        errors.push(`${where}: ${n} is a point label; select the words and press Ctrl+B`);
+        errors.push(
+          `${where}: ${n} is a point label with no length; select the words first, then add a region (REAPER) or label (Audacity)`,
+        );
         continue;
       }
       const prev = seen.get(n);
@@ -106,6 +185,27 @@ export function parseLoudness(stderr: string): number {
   } catch {
     return Number.NaN;
   }
+}
+
+/** The input's length in seconds from ffmpeg's `Duration: HH:MM:SS.xx` line; NaN if absent. */
+export function parseInputSeconds(stderr: string): number {
+  const m = /Duration: (\d+):(\d+):(\d+(?:\.\d+)?)/.exec(stderr);
+  return m ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) : Number.NaN;
+}
+
+/** Why marks can't belong to this WAV, or null: past its end there is nothing to cut. */
+export function marksPastEnd(
+  file: string,
+  labels: readonly Label[],
+  wavSeconds: number,
+): string | null {
+  const late = labels.filter((l) => l.end > wavSeconds + 0.25);
+  if (!late.length) return null;
+  return [
+    `${file}: ${late.length} of ${labels.length} marks end after the WAV does (it is ${wavSeconds.toFixed(1)} s long; the last mark ends at ${Math.max(...late.map((l) => l.end)).toFixed(1)} s).`,
+    '    The WAV must be the whole project from 0:00 (REAPER: File → Render, Bounds: Entire project),',
+    '    and the mark times must be in seconds (REAPER: right-click the ruler, Seconds, then export again).',
+  ].join('\n');
 }
 
 /** The last `time=HH:MM:SS.xx` ffmpeg reports: the encoded duration in ms. */
